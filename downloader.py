@@ -23,7 +23,14 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from pyrogram import Client
-from pyrogram.errors import FloodWait, MessageIdsEmpty
+from pyrogram.errors import (
+    BotMethodInvalid,
+    ChannelPrivate,
+    ChatAdminRequired,
+    FloodWait,
+    MessageIdsEmpty,
+    UserNotParticipant,
+)
 from pyrogram.file_id import FileId
 
 from config import (
@@ -35,6 +42,10 @@ from config import (
 )
 
 log = logging.getLogger(__name__)
+
+# Cache of scanned forum-topic reply lists, keyed by (chat_id, topic_id).
+# Avoids re-walking a whole topic for every message in a batch.
+_TOPIC_MESSAGE_CACHE: dict = {}
 
 # Type alias for the async progress callback: (current, total) -> None
 ProgressCallback = Callable[[int, int], Awaitable[None]]
@@ -75,23 +86,147 @@ def get_media(message: Any) -> Any:
     return None
 
 
-async def fetch_message(user: Client, chat_id: str | int, message_id: int):
+async def _try_get_messages(user: Client, chat_id, message_id):
+    """Return a non-empty Message or None; never raises except FloodWait."""
+    try:
+        messages = await user.get_messages(chat_id, message_id)
+        if isinstance(messages, list):
+            message = messages[0] if messages else None
+        else:
+            message = messages
+        if message is not None and not getattr(message, "empty", False):
+            return message
+        return None
+    except FloodWait as e:
+        log.warning("FloodWait %ss while fetching %s#%s", e.value, chat_id, message_id)
+        await asyncio.sleep(e.value + 1)
+        return await _try_get_messages(user, chat_id, message_id)
+    except (ChannelPrivate, ChatAdminRequired, UserNotParticipant) as e:
+        # Access errors must propagate so the caller can report them instead
+        # of silently treating the message as "deleted".
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.warning("get_messages(%s, %s) raised %s: %s", chat_id, message_id, type(e).__name__, e)
+        return None
+
+
+async def _scan_topic_replies(user: Client, chat_id, topic_id, target_id):
+    """Scan a forum topic's replies for target_id; cache non-empty results."""
+    cache_key = (str(chat_id), topic_id)
+    cached = _TOPIC_MESSAGE_CACHE.get(cache_key)
+    if cached is None:
+        found_list: list = []
+        try:
+            async for m in user.get_discussion_replies(chat_id, topic_id):
+                found_list.append(m)
+                if len(found_list) >= 5000:
+                    break
+        except BotMethodInvalid:
+            # Expected when the session is a bot account; skip quietly.
+            log.debug("Topic scan unavailable (bot session) for %s (topic %s).", chat_id, topic_id)
+            found_list = []
+            cached = None
+        except Exception as e:  # noqa: BLE001
+            log.warning("Topic scan failed for %s (topic %s): %s: %s", chat_id, topic_id, type(e).__name__, e)
+            # Do not cache failures so we can retry later.
+            found_list = []
+            cached = None
+        else:
+            _TOPIC_MESSAGE_CACHE[cache_key] = found_list
+            cached = found_list
+    for m in (cached or []):
+        if getattr(m, "id", None) == target_id and not getattr(m, "empty", False):
+            return m
+    return None
+
+
+async def _scan_history(user: Client, chat_id, target_id, limit=3000):
+    """Scan recent chat history (newest first) for a message with target_id."""
+    try:
+        count = 0
+        async for m in user.get_chat_history(chat_id, limit=limit):
+            count += 1
+            if getattr(m, "id", None) == target_id and not getattr(m, "empty", False):
+                return m
+            # stop early once we've passed well below the target id
+            if getattr(m, "id", None) is not None and m.id < target_id - 500:
+                break
+        log.info("History scan %s: checked %d messages, target %s not found", chat_id, count, target_id)
+    except BotMethodInvalid:
+        log.debug("History scan unavailable (bot session) for %s.", chat_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("History scan failed for %s: %s: %s", chat_id, type(e).__name__, e)
+    return None
+
+
+async def fetch_message(
+    user: Client,
+    chat_id: str | int,
+    message_id: int,
+    topic_id: int | None = None,
+):
     """
     Fetch one message with the user client, honouring FloodWait (one retry).
 
     Errors such as ChannelPrivate / ChatAdminRequired are intentionally NOT
     swallowed: the caller turns them into user-friendly feedback.
+
+    Strategy (in order):
+      1. Direct get_messages by id.
+      2. If a topic id is given, scan that topic's replies (cached).
+      3. Also scan the topic whose root is the message id itself (covers the
+         case where the two numbers in the link are interpreted the other way).
+      4. Join the chat (public chats) and retry the direct fetch.
+      5. Scan recent chat history for the target id.
     """
+    log.info("fetch_message: chat=%s id=%s topic=%s", chat_id, message_id, topic_id)
+
+    # ---- join first (public chats) so subsequent fetches work ------------ #
+    if isinstance(chat_id, str):
+        try:
+            await user.join_chat(chat_id)
+            log.debug("join_chat ok (or already member): %s", chat_id)
+        except BotMethodInvalid:
+            log.debug("join_chat unavailable (bot session) for %s; continuing.", chat_id)
+        except Exception as e:  # noqa: BLE001
+            log.debug("join_chat %s: %s: %s", chat_id, type(e).__name__, e)
+
+    # ---- 1. direct fetch ------------------------------------------------ #
+    msg = await _try_get_messages(user, chat_id, message_id)
+    if msg is not None:
+        return msg
+
+    # ---- access check: distinguish "no access" from "deleted" ----------- #
     try:
-        messages = await user.get_messages(chat_id, message_id)
-        message = messages[0] if isinstance(messages, list) else messages
-        if message is None or getattr(message, "empty", False):
-            raise MessageIdsEmpty
-        return message
-    except FloodWait as e:
-        log.warning("FloodWait %ss while fetching %s#%s", e.value, chat_id, message_id)
-        await asyncio.sleep(e.value + 1)
-        return await fetch_message(user, chat_id, message_id)
+        await user.get_chat_member(chat_id, "me")
+    except UserNotParticipant:
+        log.warning("Account is not a member of %s; cannot fetch #%s.", chat_id, message_id)
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.debug("get_chat_member %s: %s: %s", chat_id, type(e).__name__, e)
+
+    # ---- 2/3. forum-topic reply scans ---------------------------------- #
+    candidate_topics = []
+    if topic_id is not None and topic_id != message_id:
+        candidate_topics.append(topic_id)
+    # Try the message id itself as a topic root (swapped interpretation).
+    candidate_topics.append(message_id)
+    for t in candidate_topics:
+        found = await _scan_topic_replies(user, chat_id, t, message_id)
+        if found is not None:
+            return found
+
+    # ---- 4. retry direct fetch after join (already joined above) -------- #
+    msg = await _try_get_messages(user, chat_id, message_id)
+    if msg is not None:
+        return msg
+
+    # ---- 5. recent history scan ---------------------------------------- #
+    msg = await _scan_history(user, chat_id, message_id)
+    if msg is not None:
+        return msg
+
+    raise MessageIdsEmpty
 
 
 async def download_media(

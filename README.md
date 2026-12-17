@@ -164,7 +164,8 @@ a fresh, unrestricted upload in the same chat.
 
 | Symptom | Fix |
 |---|---|
-| `ChannelPrivate` on a private link | The **user** account must be a member of that channel. Join it first. |
+| `ChannelPrivate` / `UserNotParticipant` on a link | The **user** account must be a member of that channel. Join it first. |
+| `BOT_METHOD_INVALID` on `GetReplies` / `GetHistory` | `SESSION_STRING` belongs to a **bot**, not a user account. Regenerate it with `generate_session.py` using your personal Telegram account. |
 | `CHAT_WRITE_FORBIDDEN` from the bot | You haven't pressed **Start** on the bot. |
 | `AUTH_KEY_UNREGISTERED` | Session string is stale/revoked — regenerate it. |
 | Slow downloads | Make sure `TgCrypto` installed successfully (see pip output). Media is fetched over several parallel connections (`DOWNLOAD_WORKERS`); if your ISP link to Telegram is the bottleneck (measure ~3 MiB/s on a single stream), more connections won't help — only a faster network will. |

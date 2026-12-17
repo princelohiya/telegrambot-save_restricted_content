@@ -30,7 +30,7 @@ import logging
 import time
 from dataclasses import dataclass
 
-from pyrogram import Client, compose, filters
+from pyrogram import Client, filters
 from pyrogram.handlers import MessageHandler
 from pyrogram.errors import (
     ChannelPrivate,
@@ -39,6 +39,7 @@ from pyrogram.errors import (
     MessageEmpty,
     MessageIdsEmpty,
     RPCError,
+    UserNotParticipant,
 )
 from pyrogram.types import Message
 
@@ -169,7 +170,9 @@ async def _status(job: Job, text: str) -> None:
 
 async def process_message(job: Job, message_id: int) -> None:
     """Extract a single message: text re-sent directly, media re-uploaded."""
-    message = await fetch_message(user, job.link.chat_id, message_id)
+    message = await fetch_message(
+        user, job.link.chat_id, message_id, topic_id=job.link.topic_id
+    )
 
     media = get_media(message)
     if media is None:
@@ -241,6 +244,13 @@ async def worker() -> None:
                     await asyncio.sleep(e.value + 1)
                     await process_message(job, message_id)  # retry once
                     count += 1
+                except UserNotParticipant:
+                    _report(
+                        job,
+                        f"🔒 The account is not a member of {job.link.chat_id}. "
+                        f"Join the chat first (or use a user-account session that has joined).",
+                    )
+                    break  # nothing else in this batch will succeed either
                 except MessageIdsEmpty:
                     _report(job, f"⚠️ Message #{message_id} not found (deleted or out of range).")
                 except (ChannelPrivate, ChatAdminRequired) as e:
@@ -468,12 +478,53 @@ def register_handlers() -> None:
     log.info("Message handlers registered.")
 
 
+def _quiet_pyrogram_disconnect() -> None:
+    """
+    Turn pyrogram's reconnect/shutdown race tracebacks into one-line warnings.
+
+    When the connection drops (or the bot is stopped), two pyrogram recovery
+    tasks can collide and one raises RuntimeError("read() called while another
+    coroutine is already waiting for incoming data") or OSError("Connection
+    lost"). The client recovers (or is shutting down), so the full trace only
+    hides real errors. Everything else keeps the default exception output.
+    """
+    loop = asyncio.get_running_loop()
+    default_handler = loop.get_exception_handler()
+
+    def handler(_loop, context):
+        exc = context.get("exception")
+        future = context.get("future") or context.get("task")
+        coro = future.get_coro() if hasattr(future, "get_coro") else None
+        filename = getattr(getattr(coro, "cr_code", None), "co_filename", "")
+
+        benign = (
+            "pyrogram" in filename
+            and isinstance(exc, (RuntimeError, OSError))
+            and (
+                "read() called while another coroutine" in str(exc)
+                or "Connection lost" in str(exc)
+            )
+        )
+        if benign:
+            log.warning("Telegram connection dropped — client is reconnecting (or shutting down).")
+            return
+
+        if default_handler is not None:
+            default_handler(_loop, context)
+        else:
+            _loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+
+
 async def main() -> None:
     """
     Construct both clients INSIDE the running event loop, register handlers,
     launch the queue worker, then idle until shutdown.
     """
     global bot, user
+
+    _quiet_pyrogram_disconnect()
 
     bot = Client(
         "extractor-bot",
@@ -496,11 +547,34 @@ async def main() -> None:
 
     worker_task = asyncio.create_task(worker())
     try:
-        # compose() starts both clients concurrently and blocks in idle()
-        # until Ctrl+C. The worker consumes the extraction queue meanwhile.
-        await compose([user, bot])
+        await user.start()
+        await bot.start()
+
+        # Warn early if SESSION_STRING is a bot account. Bots cannot call
+        # GetHistory / GetReplies / JoinChannel, so private and forum chats
+        # will fail unless a real user-account session is used.
+        try:
+            me = await user.get_me()
+            if me.is_bot:
+                log.warning(
+                    "SESSION_STRING belongs to bot @%s, not a user account. "
+                    "Generate a session with a personal account for restricted chats.",
+                    me.username or me.id,
+                )
+        except Exception as e:  # noqa: BLE001
+            log.debug("get_me check failed: %s: %s", type(e).__name__, e)
+
+        await asyncio.Event().wait()
     finally:
         worker_task.cancel()
+        try:
+            await user.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await bot.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 if __name__ == "__main__":
